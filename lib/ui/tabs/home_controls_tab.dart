@@ -79,7 +79,7 @@ class HomeControlsTab extends StatelessWidget {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '${info.chipName}${info.projectCode != null ? " · 板型 ${info.projectCode}" : ""} · 固件 ${info.firmwareVersion ?? "未知"} · ${ctrl.race?.transport.kind.toUpperCase()}',
+                          '${info.projectCode != null ? "板型 ${info.projectCode} · " : ""}固件 ${info.firmwareVersion ?? "未知"} · ${ctrl.race?.transport.kind.toUpperCase()}',
                           style: const TextStyle(fontSize: 12, color: Color(0xFF8E8E93)),
                         ),
                       ],
