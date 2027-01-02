@@ -268,7 +268,18 @@ class _Partition1562 {
   });
 }
 
+const int _rxFotaStatusErrorCmd = 0x1C91;
+
 bool _is1562Ok(int status) => status == 0 || status == 0xD0 || status == 0xD1;
+
+void _throwIfRx1C91Error(RaceFrame frame, String budLabel) {
+  if (frame.cmd != _rxFotaStatusErrorCmd) return;
+  final st = frame.payload.isNotEmpty ? frame.payload[0] : 0xFF;
+  if (st != 0x00) {
+    final hex = st.toRadixString(16).toUpperCase().padLeft(2, '0');
+    throw StateError('[$budLabel] 收到耳机 RX 0x1C91 错误状态 (0x$hex)，已立即中止刷入并退出进度条');
+  }
+}
 
 bool _isAllFF(Uint8List page) {
   for (int i = 0; i < page.length; i++) {
@@ -503,6 +514,7 @@ class AirohaFotaFlasher {
       int expectedType, {
       int timeoutMs = 6000,
       bool Function(RaceFrame)? matchInner,
+      bool acceptRx1C91 = true,
     }) async {
       checkCancel();
       final inner = buildRaceFrame(cmd, payload: payload);
@@ -518,7 +530,9 @@ class AirohaFotaFlasher {
       }
       return race.request(
         inner,
-        (f) => f.cmd == cmd && f.type == expectedType && (matchInner == null || matchInner(f)),
+        (f) =>
+            (acceptRx1C91 && f.cmd == _rxFotaStatusErrorCmd) ||
+            (f.cmd == cmd && f.type == expectedType && (matchInner == null || matchInner(f))),
         timeoutMs: timeoutMs,
       );
     }
@@ -546,6 +560,7 @@ class AirohaFotaFlasher {
         Uint8List.fromList([0x01, 0xFF, 0x00]),
         raceTypeIndication,
       );
+      _throwIfRx1C91Error(partResp, budLabel);
       final part = _parse1562Partition(partResp.payload, budLabel);
       final eraseLen = ((image.length + _sectorSize - 1) ~/ _sectorSize) * _sectorSize;
       if (part.length > 0 && eraseLen > part.length) {
@@ -567,6 +582,7 @@ class AirohaFotaFlasher {
         Uint8List.fromList([0x01, 0xFF]),
         raceTypeIndication,
       );
+      _throwIfRx1C91Error(s1, budLabel);
       if (s1.payload.isNotEmpty && !_is1562Ok(s1.payload[0])) {
         throw StateError('[$budLabel] FOTA Start 被拒绝 (0x${s1.payload[0].toRadixString(16)})');
       }
@@ -577,6 +593,7 @@ class AirohaFotaFlasher {
         Uint8List.fromList([0x01, part.recipient]),
         raceTypeIndication,
       );
+      _throwIfRx1C91Error(s2, budLabel);
       if (s2.payload.isNotEmpty && !_is1562Ok(s2.payload[0])) {
         throw StateError('[$budLabel] FOTA Transaction 被拒绝 (0x${s2.payload[0].toRadixString(16)})');
       }
@@ -587,6 +604,7 @@ class AirohaFotaFlasher {
         Uint8List.fromList([0x01, part.recipient, part.storageType, 0x00]),
         raceTypeIndication,
       );
+      _throwIfRx1C91Error(s3, budLabel);
       if (s3.payload.isNotEmpty && !_is1562Ok(s3.payload[0])) {
         throw StateError('[$budLabel] Flash 分区解锁失败 (0x${s3.payload[0].toRadixString(16)})');
       }
@@ -621,10 +639,13 @@ class AirohaFotaFlasher {
                   f.payload.length < 8 ||
                   ByteData.sublistView(f.payload).getUint32(4, Endian.little) == addr,
             );
+            _throwIfRx1C91Error(er, budLabel);
             if (er.payload.isEmpty || _is1562Ok(er.payload[0])) {
               erased = true;
               break;
             }
+          } on StateError {
+            rethrow;
           } catch (_) {}
         }
         if (!erased) {
@@ -672,17 +693,21 @@ class AirohaFotaFlasher {
                 : await race.request(
                     frame,
                     (f) =>
-                        f.cmd == RaceCmd.storagePageProgram &&
-                        f.type == raceTypeResponse &&
-                        (f.payload.length < 7 ||
-                            ByteData.sublistView(f.payload).getUint32(3, Endian.little) == pg.addr),
+                        f.cmd == _rxFotaStatusErrorCmd ||
+                        (f.cmd == RaceCmd.storagePageProgram &&
+                            f.type == raceTypeResponse &&
+                            (f.payload.length < 7 ||
+                                ByteData.sublistView(f.payload).getUint32(3, Endian.little) == pg.addr)),
                     timeoutMs: 6000,
                   );
+            _throwIfRx1C91Error(pr, budLabel);
             final count = pr.payload.length >= 3 ? pr.payload[2] : 1;
             if ((pr.payload.isEmpty || _is1562Ok(pr.payload[0])) && count > 0) {
               written = true;
               break;
             }
+          } on StateError {
+            rethrow;
           } catch (_) {}
         }
 
@@ -704,7 +729,7 @@ class AirohaFotaFlasher {
         }
       }
 
-      // Hardware SHA-256 integrity check (`0x1C01`)
+      // Hardware SHA-256 integrity check (`0x1C01` or immediate RX `0x1C91` error)
       options.onProgress(
         FotaFlashProgress(
           stage: 'integrity-check',
@@ -721,6 +746,7 @@ class AirohaFotaFlasher {
         raceTypeIndication,
         timeoutMs: 25000,
       );
+      _throwIfRx1C91Error(checkResp, budLabel);
       if (checkResp.payload.isEmpty || checkResp.payload[0] != 0) {
         throw StateError(
           '[$budLabel] 耳机端固件完整性校验未通过 (status=0x${checkResp.payload.isNotEmpty ? checkResp.payload[0].toRadixString(16) : "FF"})！暂存区未激活，原系统安全。',
@@ -734,6 +760,7 @@ class AirohaFotaFlasher {
         Uint8List.fromList([0x01, part.recipient, 0x11, 0x03]),
         raceTypeIndication,
       );
+      _throwIfRx1C91Error(stateResp, budLabel);
       if (stateResp.payload.isNotEmpty && !_is1562Ok(stateResp.payload[0])) {
         throw StateError('[$budLabel] 写入就绪状态 0x0311 失败');
       }
@@ -824,30 +851,45 @@ class AirohaFotaFlasher {
     );
     final partResp = await race.request(
       buildRaceFrame(RaceCmd.fotaPartitionInfo, payload: Uint8List.fromList([0x01, 0xFF, 0x00])),
-      (f) => f.cmd == RaceCmd.fotaPartitionInfo && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaPartitionInfo && f.type == raceTypeIndication),
       timeoutMs: 5000,
     );
+    _throwIfRx1C91Error(partResp, '当前耳机');
     final part = _parse1562Partition(partResp.payload, '当前耳机');
     final eraseLen = ((data.length + _sectorSize - 1) ~/ _sectorSize) * _sectorSize;
     if (part.length > 0 && eraseLen > part.length) {
       throw StateError('固件体积超出 FOTA 暂存区大小');
     }
 
-    await race.request(
+    final startResp = await race.request(
       buildRaceFrame(RaceCmd.fotaStart, payload: Uint8List.fromList([0x01, 0xFF])),
-      (f) => f.cmd == RaceCmd.fotaStart && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaStart && f.type == raceTypeIndication),
     );
-    await race.request(
+    _throwIfRx1C91Error(startResp, '当前耳机');
+    if (startResp.payload.isNotEmpty && !_is1562Ok(startResp.payload[0])) {
+      throw StateError('FOTA Start 被拒绝 (0x${startResp.payload[0].toRadixString(16)})');
+    }
+
+    final txResp = await race.request(
       buildRaceFrame(RaceCmd.fotaStartTransaction, payload: Uint8List.fromList([0x01, part.recipient])),
-      (f) => f.cmd == RaceCmd.fotaStartTransaction && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaStartTransaction && f.type == raceTypeIndication),
     );
-    await race.request(
+    _throwIfRx1C91Error(txResp, '当前耳机');
+    if (txResp.payload.isNotEmpty && !_is1562Ok(txResp.payload[0])) {
+      throw StateError('FOTA Transaction 被拒绝 (0x${txResp.payload[0].toRadixString(16)})');
+    }
+
+    final unlockResp = await race.request(
       buildRaceFrame(
         RaceCmd.storageLockUnlock,
         payload: Uint8List.fromList([0x01, part.recipient, part.storageType, 0x00]),
       ),
-      (f) => f.cmd == RaceCmd.storageLockUnlock && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.storageLockUnlock && f.type == raceTypeIndication),
     );
+    _throwIfRx1C91Error(unlockResp, '当前耳机');
+    if (unlockResp.payload.isNotEmpty && !_is1562Ok(unlockResp.payload[0])) {
+      throw StateError('Flash 分区解锁失败 (0x${unlockResp.payload[0].toRadixString(16)})');
+    }
 
     final sectors = eraseLen ~/ _sectorSize;
     for (int s = 0; s < sectors; s++) {
@@ -860,11 +902,15 @@ class AirohaFotaFlasher {
       ByteData.sublistView(ep)
         ..setUint32(3, addr, Endian.little)
         ..setUint32(7, _sectorSize, Endian.little);
-      await race.request(
+      final eraseResp = await race.request(
         buildRaceFrame(RaceCmd.storagePartitionErase, payload: ep),
-        (f) => f.cmd == RaceCmd.storagePartitionErase && f.type == raceTypeIndication,
+        (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.storagePartitionErase && f.type == raceTypeIndication),
         timeoutMs: 8000,
       );
+      _throwIfRx1C91Error(eraseResp, '当前耳机');
+      if (eraseResp.payload.isNotEmpty && !_is1562Ok(eraseResp.payload[0])) {
+        throw StateError('擦除扇区 0x${addr.toRadixString(16)} 失败 (0x${eraseResp.payload[0].toRadixString(16)})');
+      }
       if (s % 6 == 0 || s + 1 == sectors) {
         options.onProgress(
           FotaFlashProgress(
@@ -880,11 +926,15 @@ class AirohaFotaFlasher {
     for (int i = 0; i < pages.length; i++) {
       checkCancel();
       final pg = pages[i];
-      await race.request(
+      final pr = await race.request(
         _build1562PageProgramFrame(part.storageType, pg.addr, pg.data),
-        (f) => f.cmd == RaceCmd.storagePageProgram && f.type == raceTypeResponse,
+        (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.storagePageProgram && f.type == raceTypeResponse),
         timeoutMs: 5000,
       );
+      _throwIfRx1C91Error(pr, '当前耳机');
+      if (pr.payload.isNotEmpty && !_is1562Ok(pr.payload[0])) {
+        throw StateError('写入页 0x${pg.addr.toRadixString(16)} 失败 (0x${pr.payload[0].toRadixString(16)})');
+      }
       if (i % 16 == 0 || i + 1 == pages.length) {
         options.onProgress(
           FotaFlashProgress(
@@ -898,25 +948,39 @@ class AirohaFotaFlasher {
       }
     }
 
+    options.onProgress(
+      const FotaFlashProgress(
+        stage: 'integrity-check',
+        percent: 94,
+        message: '正在执行硬件 SHA-256 校验 (0x1C01)...',
+      ),
+    );
+
     final check = await race.request(
       buildRaceFrame(
         RaceCmd.fotaIntegrityCheck,
         payload: Uint8List.fromList([0x01, part.recipient, part.storageType]),
       ),
-      (f) => f.cmd == RaceCmd.fotaIntegrityCheck && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaIntegrityCheck && f.type == raceTypeIndication),
       timeoutMs: 25000,
     );
+    _throwIfRx1C91Error(check, '当前耳机');
     if (check.payload.isEmpty || check.payload[0] != 0) {
-      throw StateError('硬件 SHA-256 校验失败');
+      final st = check.payload.isNotEmpty ? check.payload[0].toRadixString(16).toUpperCase().padLeft(2, '0') : 'FF';
+      throw StateError('硬件 SHA-256 校验失败 (status=0x$st)，已中止刷入');
     }
 
-    await race.request(
+    final stateResp = await race.request(
       buildRaceFrame(
         RaceCmd.fotaWriteState,
         payload: Uint8List.fromList([0x01, part.recipient, 0x11, 0x02]),
       ),
-      (f) => f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeIndication),
     );
+    _throwIfRx1C91Error(stateResp, '当前耳机');
+    if (stateResp.payload.isNotEmpty && !_is1562Ok(stateResp.payload[0])) {
+      throw StateError('写入就绪状态失败 (0x${stateResp.payload[0].toRadixString(16)})');
+    }
 
     options.onProgress(
       const FotaFlashProgress(
@@ -971,9 +1035,10 @@ class AirohaFotaFlasher {
 
     final partResp = await race.request(
       buildRaceFrame(RaceCmd.fotaTwsQueryPartition, payload: Uint8List.fromList([0x00])),
-      (f) => f.cmd == RaceCmd.fotaTwsQueryPartition && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaTwsQueryPartition && f.type == raceTypeIndication),
       timeoutMs: 5000,
     );
+    _throwIfRx1C91Error(partResp, 'AB157x TWS');
     if (partResp.payload.length < 20 || partResp.payload[0] != 0) {
       throw StateError('AB157x TWS 分区查询失败');
     }
@@ -993,28 +1058,29 @@ class AirohaFotaFlasher {
 
     final startResp = await race.request(
       fotaFrame(RaceCmd.fotaStart, Uint8List.fromList([0x03, 0x01])),
-      (f) => f.cmd == RaceCmd.fotaStart && f.type != raceTypeRequest,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaStart && f.type != raceTypeRequest),
     );
+    _throwIfRx1C91Error(startResp, 'AB157x TWS');
     if (startResp.payload.isNotEmpty && startResp.payload[0] != 0) {
       useFotaHead = false;
     }
 
     await race.request(
       fotaFrame(RaceCmd.fotaStartTransaction),
-      (f) => f.cmd == RaceCmd.fotaStartTransaction && f.type == raceTypeResponse,
-    );
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaStartTransaction && f.type == raceTypeResponse),
+    ).then((f) => _throwIfRx1C91Error(f, 'AB157x TWS'));
     await race.request(
       fotaFrame(RaceCmd.fotaTwsStartTransaction),
-      (f) => f.cmd == RaceCmd.fotaTwsStartTransaction && f.type == raceTypeIndication,
-    );
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaTwsStartTransaction && f.type == raceTypeIndication),
+    ).then((f) => _throwIfRx1C91Error(f, 'AB157x TWS'));
     await race.request(
       fotaFrame(RaceCmd.fotaWriteState, Uint8List.fromList([0x00, 0x03])),
-      (f) => f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeResponse,
-    );
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeResponse),
+    ).then((f) => _throwIfRx1C91Error(f, 'AB157x TWS'));
     await race.request(
       fotaFrame(RaceCmd.fotaTwsWriteState, Uint8List.fromList([0x00, 0x03, 0x00, 0x03])),
-      (f) => f.cmd == RaceCmd.fotaTwsWriteState && f.type == raceTypeIndication,
-    );
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaTwsWriteState && f.type == raceTypeIndication),
+    ).then((f) => _throwIfRx1C91Error(f, 'AB157x TWS'));
 
     final sectors = eraseLen ~/ _sectorSize;
     final pBase = partnerStart == 0 ? agentStart : partnerStart;
@@ -1028,11 +1094,12 @@ class AirohaFotaFlasher {
         ..setUint32(5, agentStart + s * _sectorSize, Endian.little)
         ..setUint32(10, _sectorSize, Endian.little)
         ..setUint32(14, pBase + s * _sectorSize, Endian.little);
-      await race.request(
+      final er = await race.request(
         fotaFrame(RaceCmd.storageDualErase, ep),
-        (f) => f.cmd == RaceCmd.storageDualErase && f.type == raceTypeIndication,
+        (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.storageDualErase && f.type == raceTypeIndication),
         timeoutMs: 8000,
       );
+      _throwIfRx1C91Error(er, 'AB157x TWS');
       if (s % 6 == 0 || s + 1 == sectors) {
         options.onProgress(
           FotaFlashProgress(
@@ -1047,15 +1114,17 @@ class AirohaFotaFlasher {
     for (final st in [0x0301, 0x0310]) {
       final lo = st & 0xFF;
       final hi = (st >> 8) & 0xFF;
-      await race.request(
+      final r = await race.request(
         fotaFrame(RaceCmd.fotaWriteState, Uint8List.fromList([lo, hi])),
-        (f) => f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeResponse,
+        (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeResponse),
       );
+      _throwIfRx1C91Error(r, 'AB157x TWS');
       if (st == 0x0301) {
-        await race.request(
+        final tr = await race.request(
           fotaFrame(RaceCmd.fotaTwsWriteState, Uint8List.fromList([lo, hi, lo, hi])),
-          (f) => f.cmd == RaceCmd.fotaTwsWriteState && f.type == raceTypeIndication,
+          (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaTwsWriteState && f.type == raceTypeIndication),
         );
+        _throwIfRx1C91Error(tr, 'AB157x TWS');
       }
     }
 
@@ -1063,11 +1132,12 @@ class AirohaFotaFlasher {
     for (int i = 0; i < pages.length; i += 2) {
       checkCancel();
       final batch = pages.sublist(i, (i + 2 < pages.length) ? (i + 2) : pages.length);
-      await race.request(
+      final pr = await race.request(
         _build157xBatchPageProgramFrame(storage, batch, useFotaHead: useFotaHead),
-        (f) => f.cmd == RaceCmd.storagePageProgram && f.type == raceTypeResponse,
+        (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.storagePageProgram && f.type == raceTypeResponse),
         timeoutMs: 6000,
       );
+      _throwIfRx1C91Error(pr, 'AB157x TWS');
       final done = i + batch.length;
       if ((i ~/ 2) % 8 == 0 || done == pages.length) {
         options.onProgress(
@@ -1084,28 +1154,32 @@ class AirohaFotaFlasher {
 
     final pCheck = await race.request(
       fotaFrame(RaceCmd.fotaIntegrityCheck, Uint8List.fromList([0x01, 0x01, storage])),
-      (f) => f.cmd == RaceCmd.fotaIntegrityCheck && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaIntegrityCheck && f.type == raceTypeIndication),
       timeoutMs: 25000,
     );
+    _throwIfRx1C91Error(pCheck, '副耳 Partner');
     if (pCheck.payload.isEmpty || pCheck.payload[0] != 0) {
       throw StateError('副耳 SHA-256 完整性校验未通过');
     }
-    await race.request(
+    final twsState = await race.request(
       fotaFrame(RaceCmd.fotaTwsWriteState, Uint8List.fromList([0x11, 0x03, 0x11, 0x03])),
-      (f) => f.cmd == RaceCmd.fotaTwsWriteState && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaTwsWriteState && f.type == raceTypeIndication),
     );
+    _throwIfRx1C91Error(twsState, 'AB157x TWS');
     final aCheck = await race.request(
       fotaFrame(RaceCmd.fotaIntegrityCheck, Uint8List.fromList([0x01, 0x00, storage])),
-      (f) => f.cmd == RaceCmd.fotaIntegrityCheck && f.type == raceTypeIndication,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaIntegrityCheck && f.type == raceTypeIndication),
       timeoutMs: 25000,
     );
+    _throwIfRx1C91Error(aCheck, '主耳 Agent');
     if (aCheck.payload.isEmpty || aCheck.payload[0] != 0) {
       throw StateError('主耳 SHA-256 完整性校验未通过');
     }
-    await race.request(
+    final aState = await race.request(
       fotaFrame(RaceCmd.fotaWriteState, Uint8List.fromList([0x11, 0x03])),
-      (f) => f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeResponse,
+      (f) => f.cmd == _rxFotaStatusErrorCmd || (f.cmd == RaceCmd.fotaWriteState && f.type == raceTypeResponse),
     );
+    _throwIfRx1C91Error(aState, '主耳 Agent');
 
     options.onProgress(
       const FotaFlashProgress(
