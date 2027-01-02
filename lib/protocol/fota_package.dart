@@ -234,8 +234,6 @@ Uint8List updateCustomFotaHeader(Uint8List source, {String? customVersion}) {
   // Recalculate 32-byte header SHA-256 over 0x100..EOF
   final digest = crypto.sha256.convert(Uint8List.sublistView(out, 0x100)).bytes;
   out.fillRange(0, 0x100, 0xFF);
-  // Preserve bytes 32..0xFF if original had non-FF signature metadata? Actually Airoha standard header
-  // stores 32-byte SHA-256 at 0x00..0x1F and 0xFF padding in 0x20..0xFF (preserve original 0x20..0xFF).
   out.setRange(32, 0x100, source.sublist(32, 0x100));
   out.setRange(0, 32, digest);
   return out;
@@ -280,6 +278,41 @@ Map<String, String> parseFlyccXmlManifest(String xml) {
   return entries;
 }
 
+Uri _encodeSafeUri(String rawUrl) {
+  // Handle unencoded spaces (e.g. `S62_cc pro_AB1563E_ENC_...`) without double-encoding `%20`
+  final normalized = rawUrl.trim().replaceAll(' ', '%20');
+  return Uri.parse(normalized);
+}
+
+List<String> _buildCandidateDownloadUrls(String rawUrl) {
+  final candidates = <String>[];
+  void addUnique(String u) {
+    final trimmed = u.trim();
+    if (trimmed.isNotEmpty && !candidates.contains(trimmed)) {
+      candidates.add(trimmed);
+    }
+  }
+
+  addUnique(rawUrl.trim().replaceAll(' ', '%20'));
+  addUnique(rawUrl.trim());
+
+  // Handle known Airoha / FlyCC vendor naming variants on 404
+  if (rawUrl.endsWith('_fota.bin')) {
+    addUnique('${rawUrl.substring(0, rawUrl.length - 9)}.bin'.replaceAll(' ', '%20'));
+    addUnique('${rawUrl.substring(0, rawUrl.length - 9)}_fota.zip'.replaceAll(' ', '%20'));
+  } else if (rawUrl.endsWith('.bin') && !rawUrl.endsWith('_fota.bin')) {
+    addUnique('${rawUrl.substring(0, rawUrl.length - 4)}_fota.bin'.replaceAll(' ', '%20'));
+  }
+
+  // Also try swapping HTTP/HTTPS if vendor host fails TLS or proxy rejects path
+  if (rawUrl.startsWith('${FlyccOfficialOtaClient.proxyBaseUrl}/')) {
+    final tail = rawUrl.substring(FlyccOfficialOtaClient.proxyBaseUrl.length);
+    addUnique('${FlyccOfficialOtaClient.directVendorHost}$tail'.replaceAll(' ', '%20'));
+  }
+
+  return candidates;
+}
+
 /// Official FlyCC OTA client: fetches stock firmware base packages for `S82` (1563E Pro3),
 /// `S62` (1563E), `S505` (1562AE), `S705`/`S865` (1571AM) to use as custom ROM base or recovery.
 class FlyccOfficialOtaClient {
@@ -314,12 +347,17 @@ class FlyccOfficialOtaClient {
         if (json['ok'] == true) {
           final rawFiles = (json['files'] as List? ?? []);
           final files = rawFiles.whereType<Map<String, dynamic>>().map((f) {
-            final path = (f['proxyPath'] ?? '').toString();
-            final cleanPath = path.startsWith('/') ? path : '/$path';
+            final direct = (f['url'] ?? f['downloadUrl'] ?? '').toString().trim();
+            final path = (f['proxyPath'] ?? '').toString().trim();
+            final resolvedUrl = direct.startsWith('http://') || direct.startsWith('https://')
+                ? direct
+                : path.startsWith('http://') || path.startsWith('https://')
+                    ? path
+                    : '$proxyBaseUrl${path.startsWith('/') ? path : '/$path'}';
             return OfficialOtaFileEntry(
               role: (f['role'] ?? 'unified').toString(),
               filename: (f['filename'] ?? 'official_fota.bin').toString(),
-              downloadUrl: '$proxyBaseUrl$cleanPath',
+              downloadUrl: _encodeSafeUri(resolvedUrl).toString(),
             );
           }).toList();
           return OfficialOtaCheckResult(
@@ -338,7 +376,7 @@ class FlyccOfficialOtaClient {
     final baseDir = known?.baseDir ?? 'tws_fota_bin/';
     final base = '$directVendorHost/$baseDir$resolvedProject/$resolvedChip/';
     final manifestRes = await http
-        .get(Uri.parse('${base}fota'))
+        .get(_encodeSafeUri('${base}fota'))
         .timeout(const Duration(seconds: 8));
     if (manifestRes.statusCode != 200) {
       throw StateError('无法连接官方固件库 (HTTP ${manifestRes.statusCode})');
@@ -358,10 +396,12 @@ class FlyccOfficialOtaClient {
         files: const [],
       );
     }
-    final shortName = targetFolder.endsWith('_fota')
-        ? targetFolder.substring(0, targetFolder.length - 5)
-        : targetFolder;
+    final cleanFolder = targetFolder.replaceAll(RegExp(r'^/+|/+$'), '');
+    final shortName = cleanFolder.endsWith('_fota')
+        ? cleanFolder.substring(0, cleanFolder.length - 5)
+        : cleanFolder;
     final binName = '${shortName}_fota.bin';
+    final fullUrl = _encodeSafeUri('$base$cleanFolder/$binName').toString();
     return OfficialOtaCheckResult(
       project: resolvedProject,
       chip: resolvedChip,
@@ -372,7 +412,7 @@ class FlyccOfficialOtaClient {
         OfficialOtaFileEntry(
           role: 'unified',
           filename: binName,
-          downloadUrl: '$base$targetFolder/$binName',
+          downloadUrl: fullUrl,
         ),
       ],
     );
@@ -382,19 +422,33 @@ class FlyccOfficialOtaClient {
     String url, {
     void Function(int loaded, int total)? onProgress,
   }) async {
-    final req = http.Request('GET', Uri.parse(url));
-    final streamed = await req.send().timeout(const Duration(seconds: 20));
-    if (streamed.statusCode != 200) {
-      throw StateError('下载固件失败 (HTTP ${streamed.statusCode})');
+    final candidates = _buildCandidateDownloadUrls(url);
+    int lastStatus = 0;
+    String lastTriedUrl = url;
+
+    for (final candidate in candidates) {
+      lastTriedUrl = candidate;
+      try {
+        final req = http.Request('GET', _encodeSafeUri(candidate));
+        req.headers['User-Agent'] = 'FlyCC/1.0';
+        final streamed = await req.send().timeout(const Duration(seconds: 20));
+        lastStatus = streamed.statusCode;
+        if (streamed.statusCode == 200) {
+          final total = streamed.contentLength ?? 0;
+          final builder = BytesBuilder(copy: false);
+          int loaded = 0;
+          await for (final chunk in streamed.stream) {
+            builder.add(chunk);
+            loaded += chunk.length;
+            onProgress?.call(loaded, total);
+          }
+          return builder.takeBytes();
+        }
+        // Drain non-200 body before trying next candidate
+        await streamed.stream.drain<void>();
+      } catch (_) {}
     }
-    final total = streamed.contentLength ?? 0;
-    final builder = BytesBuilder(copy: false);
-    int loaded = 0;
-    await for (final chunk in streamed.stream) {
-      builder.add(chunk);
-      loaded += chunk.length;
-      onProgress?.call(loaded, total);
-    }
-    return builder.takeBytes();
+
+    throw StateError('下载固件失败 (HTTP $lastStatus) · $lastTriedUrl');
   }
 }
