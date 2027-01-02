@@ -195,7 +195,7 @@ class _StudioShellScreenState extends State<StudioShellScreen> {
                               overflow: TextOverflow.ellipsis,
                             ),
                             Text(
-                              '1563E Pro3 专优 · 自定义 PEQ · 自制 OTA',
+                              '自定义 PEQ · 自制 OTA',
                               style: TextStyle(
                                 fontSize: 10.5,
                                 color: Color(0xFF8E8E93),
